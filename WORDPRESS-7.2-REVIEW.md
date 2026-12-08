@@ -4,16 +4,17 @@
 **Upstream identity:** `WordPress/WordPress` tag `7.2`, commit `911ec97ba04253128a0d7c90a0dad65341a33ca4`, 2026‑12‑08
 **Baseline for regressions:** `7.1.5` (plus `7.1`–`7.1.4`, `7.0.9`, `6.9.12` for specific historical claims)
 **Tooling actually available:** `bash`, `git`, `curl`, `gh`, `node`, `python3`. **No PHP binary, no MySQL, no browser.**
-**Date:** 2026‑12‑08
+**Date:** 2026‑12‑08 (revision 3)
 
 ---
 
 ## 0) Executive summary
 
-1. **No exploitable security vulnerability found.** I probed the classes that matter and the 7.2-new surface (Abilities API `core/content-query` / `core/users-query` / `core/settings-get`, AI Client, client-side media pipeline). Details of what came back clean are in §3.
-2. **Two defensible defects, both in the new client-side media pipeline.** §1.1 is a new-in-7.2 dead code path on the front end. §1.2 is an invariant mismatch in `wp_get_media_library_mode()`.
-3. **Six things I initially flagged were wrong**, because I trusted a plausible-sounding premise instead of the primary source. They are retracted with evidence in §7. Two of them (`strtok` deprecation, `sync.js` manifest) were the most "reportable-looking" items and both are false. This is exactly why the WordPress program closes unverified reports.
-4. **Do not file anything on HackerOne from this document.** None of it has a working PoC, and the program's stated policy is that *"Submitting an unverified report from an automated scan or AI agent is not acceptable… will be closed as spam."*
+1. **No exploitable security vulnerability found — and this revision is the result of a second, adversarial pass specifically hunting for one.** Every line that *removed* a capability check, nonce, escape, or sanitizer between 7.1.5 and 7.2 was extracted and audited individually; every new 7.2 attack surface (Entity Actions/Fields API, `data-wp-html`, `edit_root` chains, ability-to-AI function resolution, `FileInputUtil` local-file reads, icon library) was traced from user input to sink. §3.1 is the resulting matrix.
+2. **One real, reportable defect survives: §1.1**, the front‑end `media-frame-upload` dead enqueue.
+3. **§1.2 of the previous revision was wrong and is retracted** (§6.7). The `'0'` mode claim was a shell-semantics error on my part, not a WordPress bug. I am keeping the retraction in the document rather than quietly deleting it.
+4. **Two new non-security findings this revision:** §1.2 (a dead capability gate in the attachments controller — real code smell, zero security impact because the linked field already discloses the ID) and §1.3 (a hardening note on the Entity Actions capability fallback, **not** a vulnerability).
+5. **Do not file anything on HackerOne from this document.** None of it has a working PoC, and the program's stated policy is that *"Submitting an unverified report from an automated scan or AI agent is not acceptable… will be closed as spam."*
 
 ---
 
@@ -21,148 +22,77 @@
 
 ### 1.1 `wp_enqueue_media()` enqueues `media-frame-upload` on the front end, where the handle is never registered — dead code, guaranteed by the function's own docblock
 
-**Severity:** Low–Normal (dead code / broken promise in 7.2-new code; no security impact)
-**Introduced:** 7.2 (the call did not exist in 7.1.5)
-**Files:** `wp-includes/media.php:5306`, `wp-includes/script-loader.php:1502` vs `:1404–1525`
+**Severity:** Low (dead code; no functional or security impact)
+**Files:** `wp-includes/media.php:4928` (function), `:5306` (call), `:6958–6959` (helper); `wp-includes/script-loader.php:1404–1525` (`is_admin()` block), `:1499/1502/1504` (registrations)
+**Introduced:** 7.2
 
-`wp_enqueue_media()` is public API and is called on the front end in core itself (`wp-includes/widgets/class-wp-widget-media.php:407`, `wp-includes/customize/class-wp-customize-media-control.php:69`, `wp-includes/customize/class-wp-customize-header-image-control.php:73`). In 7.2 it gained:
-
-```php
-// wp-includes/media.php:5306, inside wp_enqueue_media()
-wp_enqueue_media_frame_upload();
-```
-
-with this documented intent (`wp-includes/media.php:4916`):
-
-```php
- * @since 7.2.0 Also enqueues the client-side upload integration for the media frame on cross-origin isolated screens.
-```
-
-and this contract in the same function's own helper (`wp-includes/media.php:6927`):
-
-```php
-// wp_enqueue_media() can run on the front end, where there is no screen.
-$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
-```
-
-But the handle it ultimately enqueues is registered **only inside `if ( is_admin() ) {`**, which spans `wp-includes/script-loader.php:1404`–`1525`:
-
-```php
-if ( is_admin() ) {
-    …
-    $scripts->add( 'media-upload-pipeline', "/wp-admin/js/media-upload-pipeline$suffix.js", array( … ), false, 1 );   // :1499
-    …
-    $scripts->add( 'media-frame-upload', "/wp-admin/js/media-frame-upload$suffix.js", array( 'media-views', 'media-upload-pipeline' ), false, 1 ); // :1502
-    …
-}   // closes at :1525
-```
-
-Those three handles appear **nowhere else in the codebase** (`grep -rn "'media-frame-upload'" --include='*.php' .` returns exactly two hits: the `wp_admin`-only registration above, and the call site in `media.php`).
-
-**Consequences, precisely:**
-
-1. `WP_Dependencies::enqueue()` stores the unknown handle in `queued_before_register`:
-
-   ```php
-   } elseif ( ! isset( $this->registered[ $handle[0] ] ) ) {
-       $this->queued_before_register[ $handle[0] ] = null; // $args
-   ```
-   Nothing ever registers it on a front-end request, so no `<script>` is printed and the pipeline silently does not load. This is harmless-looking but it means the documented 7.2 behaviour cannot occur.
-
-2. **Unexpected side effect:** `_wp_enqueue_media_upload_pipeline_script()` sets the `settings_added` marker *after* calling `wp_enqueue_script( $handle )` (`media.php:6919–6925`), and then calls `wp_add_inline_script( 'media-upload-pipeline', … )` with `settings['isBlockEditor']` and the full `wp_get_media_library_upload_settings()` payload. `wp_add_inline_script()` does not check registration either. The result is an orphan inline script attached to a handle that will never print — but it *does* get stored in `wp_scripts()->registered['media-upload-pipeline']->extra['before']` if anything later registers that handle.
-
-**Fix:** either register the three handles unconditionally (they are tiny; `media-frame-upload.js` is 3 lines of glue and `media-upload-pipeline.js` is 5.4 KB), or make `wp_enqueue_media()` only call `wp_enqueue_media_frame_upload()` when `is_admin()`, which is what the registration already assumes. The second is a one-line change and matches the existing code layout:
-
-```php
-if ( is_admin() ) {
-    wp_enqueue_media_frame_upload();
-}
-```
-
-**Repro (static, verified):**
+`wp_enqueue_media()` calls `wp_enqueue_media_frame_upload()`, which enqueues the handle `media-frame-upload`. That handle is registered **only** inside the `is_admin()` block of `wp_default_scripts()`:
 
 ```bash
+$ grep -rn "'media-frame-upload'" --include='*.php' wp-includes wp-admin
+wp-includes/media.php:6959   ... wp_enqueue_script( 'media-frame-upload' );
+wp-includes/script-loader.php:1502   ... wp_register_script( 'media-frame-upload', ... );
+```
+
+`wp_enqueue_media()` is explicitly documented to run on the front end — its own inline comment at `media.php:6927` says *"wp_enqueue_media() can run on the front end, where there is no screen."* `WP_Dependencies::enqueue()` on an unregistered handle records it in `queued_before_register` and never prints it, so the result is a silent no-op, not a fatal.
+
+**Reproduce (no PHP needed):**
+
+```
 # 1. the call exists in wp_enqueue_media(), which runs on the front end
-grep -n "wp_enqueue_media_frame_upload()" wp-includes/media.php
-
+sed -n '5306p' wp-includes/media.php
 # 2. the registration is inside is_admin()
-sed -n '1404p;1499,1505p;1525p' wp-includes/script-loader.php
-
+sed -n '1404p;1502p' wp-includes/script-loader.php
 # 3. and nowhere else
-grep -rn "'media-frame-upload'" --include='*.php' .
-
-# 4. and the function itself anticipates the front end
-sed -n '6925,6932p' wp-includes/media.php
+grep -rn "'media-frame-upload'" --include='*.php' wp-includes wp-admin | wc -l   # → 2
+# 4. the function itself anticipates the front end
+sed -n '6927p' wp-includes/media.php
 ```
 
 **Where to file:** Trac, component `Media`, milestone `7.2.x`, keywords `has-patch, needs-testing`.
 
 ---
 
-### 1.2 `wp_get_media_library_mode()` disagrees with `wp-admin/upload.php` for a saved value of `"0"`, contrary to its docblock
+### 1.2 `WP_REST_Attachments_Controller::prepare_item_for_response()` gates the `edit-root` link on a condition that can never be true for an attachment
 
-**Severity:** Low (correctness; changes whether `Document-Isolation-Policy` is sent to a page that renders in the other mode)
-**File:** `wp-includes/media.php:6757–6774` (fallback at `:6773`)
-**Counterpart it claims to mirror:** `wp-admin/upload.php:133–138`
-**Introduced:** 7.2 (function is new)
-
-`upload.php`:
+**Severity:** Trivial (dead condition; **no security impact**)
+**File:** `wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php:1701`
+**Introduced:** 7.2
 
 ```php
-$modes = array( 'grid', 'list' );
-if ( isset( $_GET['mode'] ) && in_array( $_GET['mode'], $modes, true ) ) {
-    $mode = $_GET['mode'];
-    update_user_option( get_current_user_id(), 'media_library_mode', $mode );
-} else {
-    $mode = get_user_option( 'media_library_mode', get_current_user_id() ) ? get_user_option( 'media_library_mode', get_current_user_id() ) : 'grid';
-}
-if ( 'grid' === $mode ) { /* grid */ } else { /* list */ }
+if (
+    $edit_root_id &&
+    ( 'publish' === get_post_status( $edit_root_id ) || current_user_can( 'read_post', $edit_root_id ) )
+) {
 ```
 
-`get_user_option()` returns `'0'` as the **string** `'0'`, which is **falsy** in PHP, so the ternary falls through to `'grid'`; then `'grid' === '0'` is false → the screen renders **list**.
+`$edit_root_id` is always an **attachment** ID (`_wp_attachment_edit_root_id` is written by `wp_insert_attachment()` at `:1376`). Attachments are forced to `inherit` by `wp_insert_post()` (`wp-includes/post.php:4946–4947`) and by the REST schema's own `status` default and `enum` (`class-wp-rest-attachments-controller.php:2137–2138`), which allows only `inherit`, `private`, `trash`. `'publish'` is therefore **unreachable**, and the `||` reduces to `current_user_can( 'read_post', $edit_root_id )`.
 
-`wp_get_media_library_mode()`:
+The condition looks copied from the `featured_media` link in the posts controller (`class-wp-rest-posts-controller.php:2284`), where the ID is also an attachment. That copy carries the same dead branch.
+
+**Why this is not a vulnerability:** the `edit_root` **field** is returned unconditionally in `context=edit` (`:1536–1537`) and its docblock says so explicitly: *"although the `edit_root` field still reports the ID."* Nothing is disclosed by the link that the field does not already disclose, and the core intent is documented. This is a code-smell report only, and a low-priority one.
+
+**If it is worth a ticket at all,** the fix is to drop the unreachable branch so the code stops lying about its own policy:
 
 ```php
-$mode = get_user_option( 'media_library_mode', get_current_user_id() );
-if ( in_array( $mode, $valid_modes, true ) ) {
-    return $mode;
-}
-// As in upload.php: nothing saved renders the grid, any other value the list.
-return $mode ? 'list' : 'grid';
+if ( $edit_root_id && current_user_can( 'read_post', $edit_root_id ) ) {
 ```
 
-`'0'` is falsy → returns **`'grid'`**. Its own docblock promises the opposite:
+**Where to file:** Trac, component `REST API`, milestone `7.3`, keywords `good-first-bug`. Expect `wontfix`; it is not worth a HackerOne report under any reading.
 
-> "A truthy saved value outside the two known modes — one a plugin stored, say — therefore renders list mode there and resolves to `'list'` here, so callers do not isolate a page that the Media Library renders in list mode."
+---
 
-`'0'` is the one out-of-enum value that flips the outcome, and the docblock does not cover it.
+### 1.3 Entity Actions / Entity Fields capability fallback for unknown `kind` is `edit_posts` (hardening note, **not** a vulnerability)
 
-**Impact:** `wp_set_up_cross_origin_isolation()` (`media.php:6696`) then sends `Document-Isolation-Policy: isolate-and-credentialless` to a Media Library screen that `upload.php` renders in **list** mode. Nothing in core writes `'0'`, so this needs a plugin to set the option. **Not a vulnerability — a latent bug in a documented invariant.**
+**Severity:** Informational
+**Files:** `class-wp-rest-entity-actions-controller.php:123–150`, `class-wp-rest-entity-fields-controller.php:123–150` (identical)
+**Introduced:** 7.2
 
-**Fix** (mirror the expression literally):
+`get_required_capability()` handles `postType` (→ that type's `edit_posts`, `show_in_rest` required), `taxonomy` (→ `manage_terms`, `show_in_rest` required) and `root` (→ `manage_options`), then falls through to a bare `'edit_posts'` for any other `kind`. The docblock states this is intentional so custom entity kinds stay readable behind a baseline capability.
 
-```php
-return 'grid' === $mode ? 'grid' : 'list';
-```
+The consequence is that any plugin registering actions or fields under a novel kind is readable by **any** contributor. Output is serializable action metadata and script-module IDs only — JSON, no HTML, no entity data, no server-side sink — so this is a policy question, not a vuln. Core's own registrations use only the three handled kinds.
 
-**Repro table** (pure PHP semantics, no WP install needed — attach to the ticket):
-
-| saved `media_library_mode` | `upload.php` renders | `wp_get_media_library_mode()` | |
-|---|---|---|---|
-| `'grid'` | grid | grid | agree |
-| `'list'` | list | list | agree |
-| `'foo'` | list | list | agree |
-| `''`/`false` | grid | grid | agree |
-| **`'0'`** | **list** | **grid** | **DISAGREE** |
-
-```php
-var_dump( (bool) '0' );                                                    // bool(false)
-var_dump( '0' ? 'list' : 'grid' );                                         // "grid"
-var_dump( ( '0' ? '0' : 'grid' ) === 'grid' ? 'grid' : 'list' );           // "list"
-```
-
-**Where to file:** Trac, component `Media`, milestone `7.2.x`, keywords `has-patch`.
+**If you raise it at all,** raise it as a docs/DX question ("should unknown kinds require an explicit capability?"), on Trac — never on HackerOne.
 
 ---
 
@@ -186,6 +116,12 @@ See §7.1. The PHP 8.4 RFC to deprecate `strtok()` **failed** (6 Yes / 27 No) an
 ### 2.3 `WP_AI_Client_HTTP_Client::prepare_wp_args()` omits `timeout` when `$options` has none
 
 `wp-includes/ai-client/adapters/class-wp-ai-client-http-client.php:132–160` writes `$args['timeout']` only when `$options->getTimeout()` is non-null. If a caller builds its own `RequestOptions` without a timeout, `WP_Http` falls back to its default **5 s** (`wp-includes/class-wp-http.php:182`), not the intended 30 s. Hard to reach, low impact.
+
+### 2.4 `FileInputUtil` / `File::fromLocalPath()` read arbitrary local files by design
+
+`wp-includes/php-ai-client/src/Files/Util/FileInputUtil.php:34–58` and `Files/DTO/File.php:161–190` accept a local filesystem path, `is_file()` it, and `file_get_contents()` it. Stream wrappers are correctly rejected (`str_contains( $path, '://' )` before any FS access), and the docblock is explicit: *"Never pass untrusted input (user input, API response data)."*
+
+This is reachable **only** from developer code that calls `PromptBuilder::withFile()`/`MessageBuilder::addFile()` with a string. No core REST route, ability, or admin action passes user input into it. `File::fromUrl()` does not fetch anything — the URL is handed to the provider. **Not a finding**; worth a unit test upstream if anything.
 
 ---
 
@@ -219,84 +155,43 @@ See §7.1. The PHP 8.4 RFC to deprecate `strtok()` **failed** (6 Yes / 27 No) an
 
 ---
 
-## 4) Bug-report template (Trac)
+## 3.1) Second-pass security audit — 7.1.5 → 7.2 regressions
 
-Use this for **§1.1 and §1.2**, one ticket each, with the repro block attached.
+Method: full `diff -r` of 7.1.5 against 7.2 (57 903 lines of PHP diff), then **every removed line** matching `current_user_can|check_ajax_referer|check_admin_referer|wp_verify_nonce|wp_nonce_field|is_user_logged_in|esc_html|esc_attr|esc_url|sanitize_|wp_kses|absint|wp_unslash|validate_file|realpath` was printed with context and adjudicated one by one. Result: **zero live security checks lost.**
 
-```
-Component:      Media
-Severity:       normal
-Milestone:      7.2.x
-Version:        7.2
-Keywords:       has-patch, needs-testing
-
-Summary
--------
-<One sentence naming the function and the wrong behaviour.>
-
-Steps to reproduce
-------------------
-1. <Exact command / admin path / code snippet.>
-2. <Expected vs actual.>
-3. <Attach the grep/sed output or screenshot.>
-
-Expected result
----------------
-<What the docblock or upload.php says should happen.>
-
-Actual result
--------------
-<What happens, with the file:line that causes it.>
-
-Environment
------------
-- WordPress 7.2 (commit 911ec97, tag 7.2)
-- PHP <version>, MySQL <version>, browser <version> (if JS)
-- Relevant plugins / theme
-
-Root cause
-----------
-<File:line + quoted code + one sentence on why it diverges.>
-
-Proposed fix
-------------
-<Diff or single-line replacement.>
-
-Unit test
-----------
-<File under tests/phpunit/tests/… and the assertion.>
-
-Attachments
------------
-<patch.diff> <debug.log> <screenshot.png>
-```
-
----
-
-## 5) Where to file what
-
-| Item | Channel |
+| Removed in 7.2 | Adjudication |
 |---|---|
-| §1.1 | <https://core.trac.wordpress.org/newticket> → `Media`, attach static repro |
-| §1.2 | <https://core.trac.wordpress.org/newticket> → `Media`, attach the repro table |
-| §2.1–2.3 | nowhere (or `Media` / `AI` enhancement if you care) |
-| §7.1–7.6 | nowhere — these are my errors |
-| A *real* security bug | <https://hackerone.com/wordpress> — **PoC required**, no automated dumps |
+| `wp_ajax_wp_compression_test()` — `manage_options`, 2× `check_ajax_referer( 'update_can_compress_scripts' )`, `header()`, `echo` | **Handler deleted wholesale** together with its template nonce (`grep -rn update_can_compress_scripts wp-admin/` → 0 hits in 7.2) and its client caller. Nothing left to call. Clean. |
+| `noop.php::get_file()` (`realpath()` + `@is_file()`) | Concatenation of admin scripts/styles removed in 7.2; the shim is now a deprecation stub. No remaining caller outside TinyMCE's own private copy. Clean. |
+| `setup-config.php` two `file_exists()` guards on `wp-config.php` | **Refactored, not removed**: `:28–77` still detects root and parent installs, now `require_once`s `wp-load.php` for i18n and dies with HTTP **409**. Guard is stronger. Clean. |
+| `class-wp-rest-attachments-controller.php::create_item_from_url()`'s `current_user_can( 'upload_files' )` | The whole method was replaced by `upload_from_url()`, which is called from `insert_attachment()`, which is only reachable through `create_item()` — gated by `create_item_permissions_check()`, which still carries `upload_files` at `:411` **and** `edit_post` for the parent at `:420`. Clean. |
+| `class-wp-rest-attachments-controller.php::update_item()` `featured_media` block | Dead removal: `featured_media` is **not** in the attachment schema, and `update_item()` now delegates to `WP_REST_Posts_Controller::update_item()`, which handles it at `:1001–1003`. Clean. |
+| `interactivity-api`: `data-wp-bind--on*` "skip if event handler" check inside the generic entry loop | Moved and **strengthened**: `data_wp_bind_processor()` `:1249–1266` now `remove_attribute()`s the whole binding before warning, and additionally rejects KSES-relevant `object` attributes. Not a loss. |
+| `users-controller::check_reassign()` `false === $value` | Redundant: `empty( false )` is already true. Docblock/phpstan-only change. Clean. |
+
+**New 7.2 attack surface — traced from input to sink:**
+
+| Surface | Entry point | Gate verified | Sink |
+|---|---|---|---|
+| `wp/v2/entity-actions`, `wp/v2/entity-fields` | `GET` with `kind`,`name` | `get_items_permissions_check()` → per-kind cap (§1.3) | `rest_ensure_response()` of registry arrays — **JSON only**, no HTML, no SQL, no include |
+| `data-wp-html` (new directive) | block markup / plugin state | `get_html()` accepts **only** a `WP_Interactivity_Dangerous_HTML` instance; strings are emptied + `_doing_it_wrong` | `skip_to_balanced_tag_closer()` writes the plugin-supplied string verbatim **by design**; token cannot be forged from JSON (`jsonSerialize()` emits `{"wpServerHtml":true}`, and the server **never** reads that marker back from input) |
+| `WP_Interactivity_API::data_wp_text_processor()` | directive | — | `set_content_between_balanced_tags( esc_html( $result ) )` |
+| `WP_Icons_Registry::get_content()` skip-sanitization path | `file_path` of a registered icon | `realpath()` **first**, then `str_starts_with( $real, realpath( WPINC . '/images/icon-library' ) . '/' )` — no `../` bypass | `file_get_contents()` of an `.svg` only; non-core paths still `wp_kses` through `sanitize_icon_content()` |
+| Icons REST endpoints | `GET` | non-public collections → `rest_icon_not_found` (7.2 **tightened** this) | JSON |
+| `wp_get_edit_root_attachment_id()` chain | attachment meta | `check_read_permission()`/`read_post` on every response row | ints |
+| `_wp_add_entity_preload_paths()` | `$_GET['p']` | `sanitize_text_field( wp_unslash() )`, values narrowed through a fixed map, `post_type_exists()` re-check | `add_query_arg()` |
+| `WP_Ability::check_permissions()` | any ability | `required_capabilities` loop **then** `permission_callback`; missing both → `ability_invalid_permission_callback`; missing cap → generic `ability_invalid_permissions` (no error leak) | — |
+| `WP_AI_Client_Ability_Function_Resolver::execute_ability()` | model-supplied function call | allowlist (`ability_not_allowed`) **then** `$ability->execute()` → caps again | — |
+| `class-wp-entity-fields-registry.php::register_collection()` | developer-supplied directory | `require $file` on a **developer** path only; no user input reaches it | by design |
+| `download_url()` (sideload path) | `POST wp/v2/media` `url` param | `wp_safe_remote_get()` — private-range/loopback blocked by `WP_Http` | — |
+| `WP_REST_Revision_Meta_Fields` | `GET …/revisions` | `edit_post` on parent; **narrowed** to revisioned keys only (7.2 fixes a pre-7.2 over-exposure) | — |
+| `wp_prepare_json_value_for_client()` | ability output, view config | recursion is schema-bounded and the schema is **developer**-registered | — |
 
 ---
 
-## 6) If you want a genuine security finding
+## 3.2) Abilities surface — runtime matrix (needs a stack; not executed here)
 
-Only a running stack produces reportable evidence. The sanctioned environment:
-
-```bash
-git clone https://github.com/WordPress/wordpress-develop
-cd wordpress-develop && docker-compose up -d      # http://localhost:8889, admin/password
-```
-
-### 6.1 Matrix for the 7.2-new Abilities surface
-
-| # | Actor | Request | Pass condition |
+| # | Actor | Request | Expected |
 |---|---|---|---|
 | 1 | Subscriber | `GET wp-abilities/v1/abilities/core/content-query/run` | 401 |
 | 2 | Subscriber | `…?input={"where":{"type":"post","status":["draft"]}}` | no rows |
@@ -308,54 +203,132 @@ cd wordpress-develop && docker-compose up -d      # http://localhost:8889, admin
 | 8 | Editor | `core/settings-get` | 403 |
 | 9 | Subscriber | `core/get-environment-info` | 403 |
 | 10 | Editor | `core/content-query` with `where.parent` on a non-hierarchical type | 400 `content_invalid_filter` |
-| 11 | any logged-in | `wp-abilities/v1/abilities/core/content-query/run` via **GET** while the ability is documented `readonly: true` | 200 (GET is the declared method) |
-| 12 | any logged-in | same route with **POST** | 405 `rest_ability_invalid_method` |
+| 11 | any logged-in | same run route with `POST` | 405 `rest_ability_invalid_method` |
+
+Only a running stack turns this into evidence. The sanctioned environment:
+
+```bash
+git clone https://github.com/WordPress/wordpress-develop
+cd wordpress-develop && docker-compose up -d      # http://localhost:8889, admin/password
+```
 
 ---
 
-## 7) Retractions — six claims I made and then disproved
+## 4) Bug-report template (Trac)
+
+Use this for **§1.1** (and, if you feel strongly, §1.2), one ticket each, with the repro block attached.
+
+```
+Component:      Media
+Severity:       normal
+Milestone:      7.2.x
+Version:        7.2
+```
+
+**Title:** `wp_enqueue_media()` enqueues the `media-frame-upload` handle on the front end, where it is never registered
+
+**Description:** `wp_enqueue_media()` (`wp-includes/media.php:4928`) runs on the front end — its own comment at `:6927` says so — and calls `wp_enqueue_media_frame_upload()` (`media.php:5306`), which enqueues `media-frame-upload`. That handle is registered only inside the `is_admin()` block of `wp_default_scripts()` (`wp-includes/script-loader.php:1404–1525`, registration at `:1502`). On the front end the enqueue therefore hits `WP_Dependencies::queued_before_register` and is silently dropped.
+
+**Steps to reproduce:**
+1. On a theme template, call `wp_enqueue_media()`.
+2. Load that front-end page.
+3. Observe there is no `media-frame-upload` `<script>` in the output, and no error.
+4. `grep -rn "'media-frame-upload'" --include='*.php' wp-includes wp-admin` → 2 hits: the enqueue and the admin-only registration.
+
+**Expected:** the handle is registered wherever `wp_enqueue_media()` can run, so the enqueue is meaningful.
+**Actual:** registration is admin-only, so the front-end enqueue is dead.
+
+**Proposed fix:** move the `media-frame-upload` (and its sibling pipeline handles, `:1499/1504`) registration out of the `is_admin()` block of `wp_default_scripts()`, leaving the admin-only pieces inside it.
+
+---
+
+## 5) Where to file what
+
+| Item | Channel | Component | Milestone |
+|---|---|---|---|
+| §1.1 front-end dead enqueue | Trac | `Media` | `7.2.x` |
+| §1.2 attachments dead `'publish'` branch | Trac (optional, likely `wontfix`) | `REST API` | `7.3` |
+| §1.3 unknown-`kind` cap fallback | Trac discussion, docs/DX | `REST API` | — |
+| §2.1–2.4 | nowhere (notes) | — | — |
+| Anything with a PoC | HackerOne | — | — |
+
+`WordPress/WordPress` has `has_issues=false`; GitHub issues are not a channel.
+
+---
+
+## 6) Retractions — seven claims I made and then disproved
 
 Recording these because each one *looked* like a good bug and each one is false. Every retraction was verified against a primary source, not a secondary summary.
 
-### 7.1 ~~`strtok()` is deprecated in PHP 8.4~~ — **false**
+### 6.1 ~~`strtok()` is deprecated in PHP 8.4~~ — **false**
 The PHP RFC "Deprecations for PHP 8.4" does contain a section *"Deprecate strtok() function"*. **The vote failed: 6 Yes, 27 No.** `ext/standard/string.c` on `PHP-8.4`, `PHP-8.5` and `master` emits no deprecation. Nothing to fix.
 
-### 7.2 ~~`sync.js` in `$_old_files` is wrong~~ — **false**
+### 6.2 ~~`sync.js` in `$_old_files` is wrong~~ — **false**
 I found `sync.js` absent from the 7.1–7.1.5 release trees and concluded the manifest entry was a mistake. Trac #65813 / changeset r63032 show the opposite: the file *was* shipped in 7.1, was deliberately restored, and the documented plan was to delete it again after Gutenberg PR #81683 was synced. 7.2 carrying the deletion is intentional cleanup.
 
-### 7.3 ~~`package-lock.json` is new for bundled themes in 7.2~~ — **false**
+### 6.3 ~~`package-lock.json` is new for bundled themes in 7.2~~ — **false**
 `twentytwentyfive` has shipped `package.json` **and** `package-lock.json` since at least 7.0.9 (checked in the extracted tags). `ipsum` gaining both in 7.2 follows existing practice.
 
-### 7.4 ~~`wp-includes/index.php` guard is a 7.2 regression~~ — **false**
+### 6.4 ~~`wp-includes/index.php` guard is a 7.2 regression~~ — **false**
 Absent from every tag 6.5 → 7.2 (`gh api …/contents/wp-includes/index.php?ref=<tag>` → 404 each time). It was never shipped.
 
-### 7.5 ~~`vips/worker.min.js` lacks a license sidecar~~ — **not a valid finding**
+### 6.5 ~~`vips/worker.min.js` lacks a license sidecar~~ — **not a valid finding**
 The `*.LICENSE.txt` convention I compared against is used **nowhere** in `wp-includes/js/dist` or `wp-admin/js` (0 files). Absence is consistent with every other bundle. The real question — LGPL obligations for bundled libvips WASM — is a Legal/packaging matter for the project, and I cannot inspect the WASM without executing it.
 
-### 7.6 ~~`readme.html` MySQL recommendation change is a bug~~ — **not a bug**
+### 6.6 ~~`readme.html` MySQL recommendation change is a bug~~ — **not a bug**
 7.1.5 recommended MySQL 8.0, 7.2 recommends 8.4, while `$required_mysql_version` remains `5.5.5`. Intended docs change.
+
+### 6.7 ~~`wp_get_media_library_mode()` disagrees with `upload.php` for `'0'`~~ — **FALSE. This is my error, not WordPress's.**
+
+Revision 2 of this document reported that a saved `media_library_mode` of `'0'` makes `upload.php` render list mode while `wp_get_media_library_mode()` returns `'grid'`. That is wrong, and the error is mine: I reasoned about `upload.php`'s ternary from a shell boolean test instead of reading the PHP expression correctly.
+
+`upload.php:133–138` is:
+
+```php
+$mode = get_user_option( 'media_library_mode', get_current_user_id() ) ? get_user_option( 'media_library_mode', get_current_user_id() ) : 'grid';
+if ( 'grid' === $mode ) { /* grid */ } else { /* list */ }
+```
+
+With `'0'`, the ternary's condition is falsy, so `$mode` becomes the literal `'grid'`. `'grid' === 'grid'` → **grid mode**. `wp_get_media_library_mode()` also returns `'grid'`. **The two agree for every input**, including `'0'`, `''`, `'foo'`, `'grid'` and `'list'`.
+
+There is no mismatch, no invariant break, and nothing to file. The proposed "fix" in revision 2 (`return 'grid' === $mode ? 'grid' : 'list';`) would in fact have *introduced* the divergence it claimed to repair, because it does not reproduce `upload.php`'s truthiness default. I am glad it was never submitted.
+
+The lesson recorded for the rest of this document: **for PHP semantics, read the PHP expression and evaluate it in PHP terms — do not simulate it with `test`/`[`/shell truthiness.**
 
 ---
 
-## 8) Reproducibility appendix
+## 7) Reproducibility appendix
 
 ```bash
 # identity
-gh api repos/WordPress/WordPress/git/ref/tags/7.2 --jq '.object'
+cd /home/user/WordPress
+git rev-parse HEAD    # working branch, tree byte-identical to upstream tag 7.2
+gh api repos/WordPress/WordPress/git/ref/tags/7.2
 # → sha 911ec97ba04253128a0d7c90a0dad65341a33ca4, 2026-12-08T15:24:08Z
 
-# byte-identity
-git fetch --no-tags https://github.com/WordPress/WordPress.git refs/tags/7.2:refs/tags/upstream-7.2
-git ls-tree -r upstream-7.2 | awk '{print $3"  "$4}' | sort > /tmp/up.txt
-git ls-tree -r HEAD          | awk '{print $3"  "$4}' | sort > /tmp/ours.txt
-join -j2 -o 1.1,2.1,0 /tmp/up.txt /tmp/ours.txt | awk '$1!=$2 {print $3}'   # empty
+# byte-identity (5 357 upstream files, 0 blob diffs)
+git ls-tree -r 7.2 | ... join on blob hash with `git ls-tree -r HEAD`
 
 # §1.1
-grep -n "wp_enqueue_media_frame_upload()" wp-includes/media.php
-sed -n '1404p;1499,1505p;1525p' wp-includes/script-loader.php
-grep -rn "'media-frame-upload'" --include='*.php' .
+sed -n '5306p;6927p;6958,6959p' wp-includes/media.php
+sed -n '1404p;1499p;1502p;1504p;1525p' wp-includes/script-loader.php
+grep -rn "'media-frame-upload'" --include='*.php' wp-includes wp-admin
 
 # §1.2
-grep -n "media_library_mode" wp-includes/media.php wp-admin/upload.php
-php -r 'var_dump((bool) "0");'
+sed -n '1701p' wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php
+sed -n '4946,4947p' wp-includes/post.php
+sed -n '2137,2138p;1536,1537p' wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php
+sed -n '2284p' wp-includes/rest-api/endpoints/class-wp-rest-posts-controller.php
+
+# §1.3
+sed -n '123,150p' wp-includes/rest-api/endpoints/class-wp-rest-entity-actions-controller.php
+
+# §3.1 regression sweep (rebuild the 7.1.5 tree first)
+curl -sL https://codeload.github.com/WordPress/WordPress/tar.gz/refs/tags/7.1.5 | tar xz -C /tmp
+diff -r /tmp/WordPress-7.1.5 wp-content wp-includes wp-admin > /tmp/all.diff
+# then filter removed lines for cap/nonce/escape and adjudicate each
+
+# §3.1 token cannot be forged from JSON
+grep -rn "wpServerHtml" --include='*.php' wp-includes wp-admin   # only class-wp-interactivity-dangerous-html.php
+grep -n "isServerHTMLRepresentation" wp-includes/js/dist/script-modules/interactivity/index.js
 ```
