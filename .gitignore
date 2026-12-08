@@ -1,0 +1,25 @@
+# Local configuration (contains DB credentials / salts)
+wp-config.php
+
+# Generated & user content
+wp-content/uploads/
+wp-content/upgrade/
+wp-content/upgrade-temp-backup/
+wp-content/cache/
+wp-content/advanced-cache.php
+wp-content/object-cache.php
+wp-content/languages/
+wp-content/mu-plugins/
+
+# Logs
+*.log
+debug.log
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+*.swp
+
+# Build artifacts
+node_modules/
+vendor/
